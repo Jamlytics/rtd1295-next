@@ -743,7 +743,7 @@ void card_stop(struct rtkemmc_host *emmc_port)
 
 #ifdef CONFIG_ARCH_RTD129x
 	//kylin A01 and HS400 mode need to reset this dummy register
-	if ((emmc_port->mmc->caps2 & MMC_CAP2_HS400_1_8V)==MMC_CAP2_HS400_1_8V)) {
+	if ((emmc_port->mmc->caps2 & MMC_CAP2_HS400_1_8V) == MMC_CAP2_HS400_1_8V) {
                 reg = readl(emmc_port->crt_membase + SYS_DUMMY);
                 isb();
                 sync(emmc_port);
@@ -764,7 +764,7 @@ void card_stop(struct rtkemmc_host *emmc_port)
 
 #ifdef CONFIG_ARCH_RTD129x
 	//kylin A01 and HS400 mode need to reset this dummy register
-	if ((emmc_port->mmc->caps2 & MMC_CAP2_HS400_1_8V)==MMC_CAP2_HS400_1_8V)) {
+	if ((emmc_port->mmc->caps2 & MMC_CAP2_HS400_1_8V) == MMC_CAP2_HS400_1_8V) {
                 reg = readl(emmc_port->crt_membase + SYS_DUMMY);
                 isb();
                 sync(emmc_port);
@@ -1768,7 +1768,8 @@ static void rtkemmc_dqs_tuning(struct mmc_host *host)
 	}
 	else {	//using GPT partition mode for eMMC after android O
 		dqs_tuning_blk_addr = emmc_port->emmc_tuning_addr / 512;	//convert from offset to block address
-		printk(KERN_ERR "GPT mode: emmc_port->emmc_tuning_addr = 0x%x, dqs_tuning_blk_addr = 0x%x\n", emmc_port->emmc_tuning_addr, dqs_tuning_blk_addr);
+		printk(KERN_ERR "GPT mode: emmc_port->emmc_tuning_addr = 0x%lx, dqs_tuning_blk_addr = 0x%lx\n",
+		       (unsigned long)emmc_port->emmc_tuning_addr, (unsigned long)dqs_tuning_blk_addr);
 	}
 
 #ifdef SHA256

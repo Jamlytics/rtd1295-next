@@ -190,21 +190,30 @@ static int dhc_soc_probe(struct platform_device *pdev)
 	int ret;
 
 	regmap = syscon_node_to_regmap(pdev->dev.of_node->parent);
-	if (IS_ERR(regmap))
+	if (IS_ERR(regmap)) {
+		dev_err(&pdev->dev, "parent regmap failed (%ld)\n", PTR_ERR(regmap));
 		return PTR_ERR(regmap);
+	}
 
 	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
-	if (!devm_request_mem_region(&pdev->dev, res->start, resource_size(res), dev_name(&pdev->dev)))
+	if (!devm_request_mem_region(&pdev->dev, res->start, resource_size(res), dev_name(&pdev->dev))) {
+		dev_err(&pdev->dev, "request_mem_region %pr failed\n", res);
 		return -EBUSY;
+	}
 
 	ret = regmap_read(regmap, REG_SB2_CHIP_ID, &val);
-	if (ret)
+	if (ret) {
+		dev_err(&pdev->dev, "read chip_id failed (%d)\n", ret);
 		return ret;
+	}
 	chip_id = FIELD_GET(SB2_CHIP_ID_CHIP_ID, val);
+	dev_info(&pdev->dev, "chip_id 0x%04x\n", chip_id);
 
 	ret = regmap_read(regmap, REG_SB2_CHIP_INFO, &val);
-	if (ret)
+	if (ret) {
+		dev_err(&pdev->dev, "read chip_info failed (%d)\n", ret);
 		return ret;
+	}
 	chip_rev = FIELD_GET(SB2_CHIP_INFO_REVISE_ID, val);
 
 	soc_dev_attr = kzalloc(sizeof(*soc_dev_attr), GFP_KERNEL);

@@ -867,6 +867,18 @@ static int rtd129x_pcie_probe(struct platform_device *pdev)
 		data->quirks = quirks->flags;
 	}
 
+	/* Allow the device tree to force quirks. Needed because this table only
+	 * lists A00/A0? revisions: a B01 RTD1296 (BPI-W2) matches nothing and
+	 * therefore skips the SB4 link-width/rate setup and uses the generic
+	 * PHY sequence. */
+	if (of_property_read_bool(pdev->dev.of_node, "realtek,quirk-sb4"))
+		data->quirks |= RTD129X_PCIE_QUIRK_SB4;
+	if (of_property_read_bool(pdev->dev.of_node, "realtek,quirk-phy-a"))
+		data->quirks |= RTD129X_PCIE_QUIRK_PHY_A;
+
+	dev_info(&pdev->dev, "soc rev match %s, quirks 0x%x\n",
+		 socattr ? "yes" : "no", data->quirks);
+
 	data->info = device_get_match_data(&pdev->dev);
 	if (!data->info)
 		return -EINVAL;

@@ -70,6 +70,11 @@
 #define REG_SD_DMA_CTL3			0x0c
 #define REG_SD_DMA_RST			0x20
 #define REG_SD_ISR			0x24
+
+/* SD_ISR status bits (CR_SD_ISR, write-1-to-clear) */
+#define SD_ISR_CARD_END			BIT(1)
+#define SD_ISR_CARD_ERR			BIT(2)
+#define SD_ISR_DMA_DONE			BIT(4)
 #define REG_SD_ISREN			0x28
 #define RTD129X_REG_SD_DUMMY_SYS	0x2c
 #define REG_SD_PAD_CTL			0x74
@@ -233,7 +238,7 @@ struct dhc_sdmmc_priv {
 	struct tasklet_struct req_end_tasklet;
 	struct mmc_request *req;
 
-	struct timer_list plug_timer;
+	struct delayed_work plug_work;
 	u8 last_card_exist;
 };
 
@@ -537,7 +542,7 @@ static void dhc_sdmmc_reset(struct dhc_sdmmc_priv *priv)
 {
 	writel(0, priv->base + REG_SD_DMA_CTL3);
 	writel(0x16, priv->base + REG_SD_ISREN);
-	writel(0x7, priv->base + REG_SD_ISREN);
+	writel(0x6, priv->base + REG_SD_ISREN);
 
 	writeb(0, priv->base + REG_SD_TRANSFER);
 	writeb(0xff, priv->base + REG_SD_CR_CARD_STOP);
@@ -617,7 +622,7 @@ static int dhc_sdmmc_transfer(struct dhc_sdmmc_priv *priv, struct mmc_command *c
 	u32 val;
 	u8 b;
 
-	dev_info(priv->dev, "%s\n", __func__);
+	dev_dbg(priv->dev, "%s\n", __func__);
 
 	writeb_relaxed(BIT(6) | cmd->opcode, priv->base + REG_SD_CMD0);
 	writeb_relaxed(cmd->arg >> 24, priv->base + REG_SD_CMD1);
@@ -653,7 +658,7 @@ static int dhc_sdmmc_transfer(struct dhc_sdmmc_priv *priv, struct mmc_command *c
 
 	writel(0x16, priv->base + REG_SD_ISREN);
 	reinit_completion(&priv->sent);
-	writel(0x6 | 1, priv->base + REG_SD_ISREN);
+	writel(0x6, priv->base + REG_SD_ISREN);
 
 	dhc_sdmmc_sync(priv);
 
@@ -681,7 +686,7 @@ static int dhc_sdmmc_stream(struct dhc_sdmmc_priv *priv, struct mmc_command *cmd
 	u16 byte_count, block_count;
 	u8 cmdcode;
 
-	dev_info(priv->dev, "%s\n", __func__);
+	dev_dbg(priv->dev, "%s\n", __func__);
 
 	arg = cmd->arg;
 	cmdcode = dhc_sdmmc_command_code(priv, cmd);
@@ -735,7 +740,7 @@ static void dhc_sdmmc_send_command(struct dhc_sdmmc_priv *priv, struct mmc_comma
 	u32 dma_buffer;
 	int ret;
 
-	dev_info(priv->dev, "%s, opcode=%u\n", __func__, (u32)cmd->opcode);
+	dev_dbg(priv->dev, "%s, opcode=%u\n", __func__, (u32)cmd->opcode);
 
 	if (cmd->opcode == MMC_SEND_OP_COND)
 		priv->mmc_detected = true;
@@ -898,7 +903,7 @@ static int dhc_sdmmc_start_signal_voltage_switch(struct mmc_host *host, struct m
 	u32 val;
 	int ret;
 
-	dev_info(priv->dev, "%s\n", __func__);
+	dev_dbg(priv->dev, "%s\n", __func__);
 
 	if (ios->signal_voltage != MMC_SIGNAL_VOLTAGE_330) {
 		ret = dhc_sdmmc_wait_signal_voltage(priv, false);
@@ -1105,7 +1110,7 @@ static int dhc_sdmmc_init(struct dhc_sdmmc_priv *priv)
 
 	writel(0x16, priv->base + REG_SD_ISR);
 	writel(0x16, priv->base + REG_SD_ISREN);
-	writel(0x07, priv->base + REG_SD_ISREN);
+	writel(0x06, priv->base + REG_SD_ISREN);
 
 	ret = dhc_sdmmc_sync(priv);
 	if (ret)
@@ -1163,15 +1168,25 @@ static irqreturn_t dhc_sdmmc_irq(int irq, void *dev_id)
 
 	dhc_sdmmc_sync(priv);
 	val = readl(priv->base + REG_SD_ISR);
-	dev_info(priv->dev, "%s ISR=%08x\n", __func__, val);
+
+	if (!(val & (SD_ISR_CARD_END | SD_ISR_CARD_ERR | SD_ISR_DMA_DONE))) {
+		/* Spurious interrupt (card-detect line noise seen on BPI-W2):
+		 * ack everything and disable the card-detect interrupt enable
+		 * (bit 0); card hotplug is handled by the plug timer poll. */
+		writel(0x17, priv->base + REG_SD_ISR);	/* ack all, incl. bit 0 */
+		writel(0x17, priv->base + REG_SD_ISREN);	/* mask all */
+		return IRQ_HANDLED;
+	}
+
 	complete(&priv->sent);
-	writel(val, priv->base + REG_SD_ISR);
+	writel(0x16, priv->base + REG_SD_ISR);
 	return IRQ_HANDLED;
 }
 
-static void rtd119x_sdmmc_plug(struct timer_list *timer)
+static void rtd119x_sdmmc_plug(struct work_struct *work)
 {
-	struct dhc_sdmmc_priv *priv = from_timer(priv, timer, plug_timer);
+	struct dhc_sdmmc_priv *priv =
+		container_of(work, struct dhc_sdmmc_priv, plug_work.work);
 	u8 val, tmp, last = priv->last_card_exist;
 
 	val = readb(priv->base + REG_SD_CARD_EXIST);
@@ -1207,12 +1222,12 @@ static void rtd119x_sdmmc_plug(struct timer_list *timer)
 	}
 	priv->last_card_exist = val;
 
-	mod_timer(&priv->plug_timer, jiffies + msecs_to_jiffies(100));
+	schedule_delayed_work(&priv->plug_work, msecs_to_jiffies(100));
 }
 
 static int rtd119x_sdmmc_pre_init(struct dhc_sdmmc_priv *priv)
 {
-	timer_setup(&priv->plug_timer, rtd119x_sdmmc_plug, 0);
+	INIT_DELAYED_WORK(&priv->plug_work, rtd119x_sdmmc_plug);
 	priv->last_card_exist = ~(u8)SD_CARD_EXIST_EXISTENCE;
 
 	return 0;
@@ -1220,14 +1235,14 @@ static int rtd119x_sdmmc_pre_init(struct dhc_sdmmc_priv *priv)
 
 static int rtd119x_sdmmc_post_add(struct dhc_sdmmc_priv *priv)
 {
-	mod_timer(&priv->plug_timer, jiffies + 3 * HZ);
+	schedule_delayed_work(&priv->plug_work, 3 * HZ);
 
 	return 0;
 }
 
 static int rtd119x_sdmmc_pre_remove(struct dhc_sdmmc_priv *priv)
 {
-	del_timer_sync(&priv->plug_timer);
+	cancel_delayed_work_sync(&priv->plug_work);
 
 	return 0;
 }
@@ -1383,11 +1398,18 @@ static int dhc_sdmmc_probe(struct platform_device *pdev)
 	ret = platform_get_irq(pdev, 0);
 	if (ret < 0)
 		goto err_irq_get;
+
+	init_completion(&priv->sent);
+
+	/* Clear any interrupts pending since boot before requesting the IRQ;
+	 * the handler calls complete(&priv->sent). */
+	writel(0x16, priv->base + REG_SD_ISR);
+	writel(0x16, priv->base + REG_SD_ISREN);
+	writel(0x06, priv->base + REG_SD_ISREN);
+
 	ret = devm_request_irq(&pdev->dev, ret, dhc_sdmmc_irq, 0, dev_name(&pdev->dev), priv);
 	if (ret < 0)
 		goto err_irq_req;
-
-	init_completion(&priv->sent);
 	priv->card_detected = false;
 	priv->card_selected = false;
 	priv->mmc_detected = false;
