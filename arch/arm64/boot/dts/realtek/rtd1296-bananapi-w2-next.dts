@@ -312,7 +312,6 @@
 				   CPU0 (RCU stall) once a card is seen.
 				   Re-enable only after adding that mutual exclusion. */
 				compatible = "realtek,rtd1295-sdmmc";
-				status = "disabled";
 				reg = <0x10400 0x200>;
 				crt-syscon = <0x0f>;
 				sb2-syscon = <0x10>;

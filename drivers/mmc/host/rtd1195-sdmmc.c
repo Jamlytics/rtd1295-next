@@ -27,6 +27,7 @@
 #include <linux/reset.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <asm/unaligned.h>
 #include <linux/timer.h>
 
 #define REG_SYS_PLL_SD1		0x1e0
@@ -176,6 +177,9 @@
 #define SD_CONFIGURE2_CRC16_CAL_DIS		BIT(6)
 #define SD_CONFIGURE2_CRC7_CAL_DIS		BIT(7)
 
+/* CONFIGURE3 */
+#define SD_CONFIGURE3_CMD_RSP_TO		BIT(0)
+
 #define SD_BUS_STATUS_CMD_LEVEL			BIT(0)
 #define SD_BUS_STATUS_DAT3_0_LEVEL		GENMASK(4, 1)
 #define SD_BUS_STATUS_CLK_TOG_STOP		BIT(6)
@@ -206,6 +210,9 @@
 #define RTD129X_NON_A00_PROLOG_EPILOG_QUIRK	BIT(1)
 
 #define SD_ALLOC_LEN	2048
+
+/* HCS bit of the ACMD41 argument (SDHC/SDXC block addressing) */
+#define MMC_SECTOR_ADDR	0x40000000
 
 struct dhc_sdmmc_priv;
 
@@ -474,16 +481,22 @@ static int dhc_sdmmc_set_speed(struct dhc_sdmmc_priv *priv, unsigned int speed)
 	case 208000000:
 		b = readb(priv->base + REG_SD_CONFIGURE1);
 		b &= ~(SD_CONFIGURE1_SDCLK_DIV | SD_CONFIGURE1_SDCLK_DIV_256);
-		writeb(b, priv->base + REG_SD_CONFIGURE1);
 		break;
 	case 200000:
 	case 400000:
 	default:
 		b = readb(priv->base + REG_SD_CONFIGURE1);
 		b |= SD_CONFIGURE1_SDCLK_DIV | SD_CONFIGURE1_SDCLK_DIV_256;
-		writeb(b, priv->base + REG_SD_CONFIGURE1);
 		break;
 	}
+
+	/* Release the read/write FIFO reset once the divider is settled.
+	 * Nothing is transferred while this bit is held (START_EN self-clears
+	 * and no END/ISR ever appears), which is why the initial 400 kHz
+	 * enumeration used to time out on every command. */
+	if ((b & SD_CONFIGURE1_MODE_SEL) != SD_CONFIGURE1_MODE_SEL_SD30)
+		b &= ~SD_CONFIGURE1_RST_RDWR_FIFO;
+	writeb(b, priv->base + REG_SD_CONFIGURE1);
 
 	ret = dhc_sdmmc_sync(priv);
 	if (ret)
@@ -534,6 +547,12 @@ static int dhc_sdmmc_set_speed(struct dhc_sdmmc_priv *priv, unsigned int speed)
 		break;
 	}
 	writel(val, priv->base + REG_SD_CKGEN_CTL);
+
+	/* Let the new card clock settle before the next command: the first
+	 * block read after a speed change (mmc_blk's partition scan runs
+	 * immediately after enumeration) otherwise comes back empty and the
+	 * partition table is never detected at boot. */
+	udelay(200);
 
 	return dhc_sdmmc_sync(priv);
 }
@@ -616,13 +635,74 @@ static u8 dhc_sdmmc_resp_type_to_configure2(struct mmc_command *cmd)
 	return val;
 }
 
+
+/*
+ * Response handling.
+ *
+ * Per the UNICORN-CR-ARCH spec the IP latches a 48-bit response in SD_CMD1..4
+ * and delivers a 136-bit (R2) response through the "RSP17" DMA path. The
+ * driver previously never copied either into cmd->resp, so every response the
+ * mmc core saw was zero: CMD8's voltage pattern never matched and ACMD41's
+ * OCR always read 0, which is why card identification never got past idle.
+ */
+static void dhc_sdmmc_read_rsp48(struct dhc_sdmmc_priv *priv, struct mmc_command *cmd)
+{
+	cmd->resp[0] = readb(priv->base + REG_SD_CMD1) << 24 |
+		       readb(priv->base + REG_SD_CMD2) << 16 |
+		       readb(priv->base + REG_SD_CMD3) << 8 |
+		       readb(priv->base + REG_SD_CMD4);
+}
+
+/*
+ * A 136-bit (R2) response is delivered as 17 bytes: the DMA buffer holds the
+ * first 16 (leading start byte 0x3F + the first 15 payload bytes) and the 17th
+ * comes from SD_CMD5. Only the 16 payload bytes (buf[1..16]) are the CID/CSD.
+ * Assembling from buf[0] instead shifts everything by one byte, which makes the
+ * mmc core report e.g. "unrecognised CSD structure version 2".
+ */
+static void dhc_sdmmc_read_rsp136(struct dhc_sdmmc_priv *priv, struct mmc_command *cmd)
+{
+	u8 buf[17];
+	int i;
+
+	memcpy(buf, priv->dma_mem, 16);
+	buf[16] = readb(priv->base + REG_SD_CMD5);
+
+	/* mmc core's UNSTUFF_BITS() treats resp[0] as the most significant
+	 * word of the 128-bit response, so the payload goes in in order. */
+	for (i = 0; i < 4; i++)
+		cmd->resp[i] = get_unaligned_be32(&buf[1 + i * 4]);
+}
+
 static int dhc_sdmmc_transfer(struct dhc_sdmmc_priv *priv, struct mmc_command *cmd,
 	u32 dma_buffer, u8 cmdcode, u16 byte_count, u16 block_count)
 {
 	u32 val;
 	u8 b;
+	int i;
 
 	dev_dbg(priv->dev, "%s\n", __func__);
+
+	/*
+	 * ACMD41 (SEND_OP_COND) special case, as in the vendor driver.
+	 *
+	 * mmc core deliberately issues the first ACMD41 with arg == 0 ("we seem
+	 * to need to set the OCR value to 0"). This card/controller combination
+	 * does not answer such a request at all - no response, no completion -
+	 * so SD identification stalled at "card never left idle". Force a real
+	 * voltage window and the HCS bit, and disable CRC16 calculation (R3 has
+	 * no data CRC to compute).
+	 */
+	if (cmd->opcode == 1) {
+		cmd->arg = MMC_VDD_30_31 | MMC_VDD_31_32 |
+			   MMC_VDD_32_33 | MMC_VDD_33_34 | MMC_SECTOR_ADDR;
+		writeb(SD_CONFIGURE3_CMD_RSP_TO, priv->base + REG_SD_CONFIGURE3);
+	} else if ((mmc_resp_type(cmd) & MMC_RSP_136) ||
+		   cmd->opcode == 51 || cmd->opcode == 13 || cmd->opcode == 6) {
+		writeb(0x05, priv->base + REG_SD_CONFIGURE3);	/* vendor value */
+	} else {
+		writeb(0x00, priv->base + REG_SD_CONFIGURE3);
+	}
 
 	writeb_relaxed(BIT(6) | cmd->opcode, priv->base + REG_SD_CMD0);
 	writeb_relaxed(cmd->arg >> 24, priv->base + REG_SD_CMD1);
@@ -632,6 +712,15 @@ static int dhc_sdmmc_transfer(struct dhc_sdmmc_priv *priv, struct mmc_command *c
 	writeb_relaxed(0x0, priv->base + REG_SD_CMD5);
 
 	b = dhc_sdmmc_resp_type_to_configure2(cmd);
+	if (mmc_resp_type(cmd) & MMC_RSP_136)
+		b |= SD_CONFIGURE2_CRC16_CAL_DIS;	/* vendor uses 0x42 for R2 */
+	else if (cmd->opcode == 51 || cmd->opcode == 13 || cmd->opcode == 6)
+		/* Data-carrying commands: the vendor uses 0x41 (R1 |
+		 * CRC16_CAL_DIS) for these. Without CRC16_CAL_DIS the
+		 * controller reports a card error and the DMA never lands,
+		 * which is why the SCR read produced garbage and mmc core
+		 * complained "invalid bus width". */
+		b |= SD_CONFIGURE2_CRC16_CAL_DIS;
 	writeb_relaxed(b, priv->base + REG_SD_CONFIGURE2);
 
 	writeb_relaxed(byte_count,      priv->base + REG_SD_BYTE_CNT_L);
@@ -644,7 +733,11 @@ static int dhc_sdmmc_transfer(struct dhc_sdmmc_priv *priv, struct mmc_command *c
 	val = FIELD_PREP(SD_DMA_CTL2_DMA_LEN, block_count);
 	writel_relaxed(val, priv->base + REG_SD_DMA_CTL2);
 	val = 0;
-	if ((byte_count == 17) || ((b & SD_CONFIGURE2_RESP_TYPE) == SD_CONFIGURE2_RESP_TYPE_17B))
+	if (mmc_resp_type(cmd) & MMC_RSP_136) {
+		/* 136-bit response is DMAed into the buffer via the RSP17 path */
+		val |= SD_DMA_CTL3_RSP17_SEL | SD_DMA_CTL3_DDR_WR | SD_DMA_CTL3_DMA_XFER;
+	} else if ((byte_count == 17) ||
+		   ((b & SD_CONFIGURE2_RESP_TYPE) == SD_CONFIGURE2_RESP_TYPE_17B))
 		val |= SD_DMA_CTL3_RSP17_SEL;
 	else if (byte_count == 64)
 		val |= SD_DMA_CTL3_DAT64_SEL;
@@ -656,20 +749,105 @@ static int dhc_sdmmc_transfer(struct dhc_sdmmc_priv *priv, struct mmc_command *c
 		val |= SD_DMA_CTL3_DMA_XFER;
 	writel_relaxed(val, priv->base + REG_SD_DMA_CTL3);
 
-	writel(0x16, priv->base + REG_SD_ISREN);
+	/* Clear status and fire. The interrupt sources stay armed permanently
+	 * (as in U-Boot and the vendor driver); masking them around each
+	 * command loses the completion interrupt. */
+	if (mmc_resp_type(cmd) & MMC_RSP_136)
+		memset(priv->dma_mem, 0, 16);
+
+	writel(0x16, priv->base + REG_SD_ISR);
 	reinit_completion(&priv->sent);
-	writel(0x6, priv->base + REG_SD_ISREN);
+
+	/* Command-only transfers use Int0|Int1|Int2 like the vendor driver;
+	 * data transfers additionally need Int4 (DMA done). */
+	if (cmdcode == SD_TRANSFER_CMD_CODE_SENDCMDGETRSP)
+		writel(0x07, priv->base + REG_SD_ISREN);
+	else
+		writel(0x15, priv->base + REG_SD_ISREN);
 
 	dhc_sdmmc_sync(priv);
 
 	b = SD_TRANSFER_START_EN | (cmdcode & SD_TRANSFER_CMD_CODE);
 	writeb(b, priv->base + REG_SD_TRANSFER);
 
-	wait_for_completion_timeout(&priv->sent, msecs_to_jiffies(3000));
+	/*
+	 * Poll for completion.
+	 *
+	 * On this controller the transfer-end status only becomes visible on a
+	 * subsequent read of SD_TRANSFER, and SD_ISR never latches anything for
+	 * a completed command (measured: the command really does finish in
+	 * 200-400us, but ISR stays 0 and no interrupt is ever raised). Waiting
+	 * on the completion therefore always timed out, and the command was
+	 * reported as failed even though it had succeeded.
+	 */
+	{
+		unsigned long tmo = jiffies + msecs_to_jiffies(1000);
 
-	b = readb(priv->base + REG_SD_TRANSFER);
+		for (i = 0; i < 20000 && time_before(jiffies, tmo); i++) {
+			b = readb(priv->base + REG_SD_TRANSFER);
+			if ((b & (SD_TRANSFER_END_STATE | SD_TRANSFER_IDLE_STATE)) ==
+			    (SD_TRANSFER_END_STATE | SD_TRANSFER_IDLE_STATE))
+				break;
+			udelay(50);
+		}
+	}
+
+	if ((b & SD_TRANSFER_END_STATE) && (b & SD_TRANSFER_IDLE_STATE)) {
+		if (mmc_resp_type(cmd) & MMC_RSP_136) {
+			u32 rv;
+
+			dhc_sdmmc_read_rsp136(priv, cmd);
+
+			/* The RSP17 DMA channel stays armed after a 136-bit
+			 * response; the next command (e.g. CMD3) then never
+			 * completes. Quiesce and pulse the DMA reset. */
+			writel(0, priv->base + REG_SD_DMA_CTL3);
+			rv = readl(priv->base + REG_SD_DMA_RST);
+			rv &= ~SD_DMA_RST_DMA_RSTN;
+			writel(rv, priv->base + REG_SD_DMA_RST);
+			rv |= SD_DMA_RST_DMA_RSTN;
+			writel(rv, priv->base + REG_SD_DMA_RST);
+			dhc_sdmmc_sync(priv);
+		}
+		else if (mmc_resp_type(cmd) & MMC_RSP_PRESENT)
+			dhc_sdmmc_read_rsp48(priv, cmd);
+	}
+
+	/*
+	 * For data transfers the command can be "done" while the DMA engine is
+	 * still writing the buffer; reading it then returns partial data (and
+	 * the cache sync is useless). Wait for Int4 (DMA done) as well.
+	 */
+	if (cmd->data && (b & SD_TRANSFER_END_STATE)) {
+		unsigned long tmo = jiffies + msecs_to_jiffies(500);
+
+		while (time_before(jiffies, tmo)) {
+			if (readl(priv->base + REG_SD_ISR) & SD_ISR_DMA_DONE)
+				break;
+			udelay(50);
+		}
+		writel(SD_ISR_DMA_DONE, priv->base + REG_SD_ISR);
+	}
+
+	/* NOTE: SD_TRANSFER status is read-to-clear - do NOT read it again
+	 * here, the completion just observed would be consumed and the command
+	 * would be misreported as failed. */
 	if (!((b & SD_TRANSFER_END_STATE) && (b & SD_TRANSFER_IDLE_STATE))) {
-		dev_warn(priv->dev, "timeout!\n");
+		dev_warn(priv->dev,
+			 "cmd%u failed: transfer=0x%02x (end=%u idle=%u err=%u start=%u) "
+			 "isr=0x%x exist=0x%02x bussts=0x%02x cfg1=0x%02x cfg2=0x%02x arg=0x%08x resp=%08x\n",
+			 cmd->opcode, b,
+			 !!(b & SD_TRANSFER_END_STATE), !!(b & SD_TRANSFER_IDLE_STATE),
+			 !!(b & SD_TRANSFER_ERR_STATUS), !!(b & SD_TRANSFER_START_EN),
+			 readl(priv->base + REG_SD_ISR),
+			 readb(priv->base + REG_SD_CARD_EXIST),
+			 readb(priv->base + REG_SD_BUS_STATUS),
+			 readb(priv->base + REG_SD_CONFIGURE1),
+			 readb(priv->base + REG_SD_CONFIGURE2),
+			 cmd->arg, cmd->resp[0]);
+		dev_warn(priv->dev, "  raw CMD1..4 = %02x %02x %02x %02x\n",
+			 readb(priv->base + REG_SD_CMD1), readb(priv->base + REG_SD_CMD2),
+			 readb(priv->base + REG_SD_CMD3), readb(priv->base + REG_SD_CMD4));
 		return -ETIMEDOUT;
 	}
 
@@ -721,14 +899,38 @@ static int dhc_sdmmc_stream(struct dhc_sdmmc_priv *priv, struct mmc_command *cmd
 		if (block_count == 0 && dma_len)
 			block_count = 1;
 
-		ret = dhc_sdmmc_transfer(priv, cmd, dma_addr, cmdcode, byte_count, block_count);
-		if (ret) {
-			cmd->arg = arg;
-		} else {
-			cmd->arg += dma_len;
-			data->bytes_xfered += dma_len;
+		dma_sync_sg_for_device(priv->dev, sg, 1, dma_dir);
+
+		/*
+		 * Small transfers (SCR = 8B, switch/status = 64B) are bounced
+		 * through our own coherent buffer. The controller always moves a
+		 * 64-byte datum for these commands, which would overrun mmc
+		 * core's 8-byte SCR buffer, and DMAing straight into the
+		 * scatterlist did not land at all for them.
+		 */
+		if (dma_len < 512) {
+			memset(priv->dma_mem, 0, 64);
+			ret = dhc_sdmmc_transfer(priv, cmd, priv->dma_handle,
+						 cmdcode, byte_count, block_count);
+			if (!ret)
+				memcpy(sg_virt(sg), priv->dma_mem, dma_len);
+			else
+				cmd->arg = arg;
+			continue;
 		}
+
+		ret = dhc_sdmmc_transfer(priv, cmd, dma_addr, cmdcode, byte_count, block_count);
+		dma_sync_sg_for_cpu(priv->dev, sg, 1, dma_dir);
+		/* Do NOT advance cmd->arg: the mmc core owns the block address and
+		 * reuses it for retries. Adding the byte length here made retries
+		 * read from the wrong offset (same sector returned different data).
+		 */
+		if (ret)
+			cmd->arg = arg;
 	}
+
+	if (!ret)
+		data->bytes_xfered = data->blksz * data->blocks;
 
 	dma_unmap_sg(priv->dev, data->sg, data->sg_len, dma_dir);
 
@@ -759,7 +961,13 @@ static void dhc_sdmmc_send_command(struct dhc_sdmmc_priv *priv, struct mmc_comma
 		else
 			dma_buffer = priv->dma_handle;
 
-		ret = dhc_sdmmc_transfer(priv, cmd, dma_buffer, SD_TRANSFER_CMD_CODE_SENDCMDGETRSP, 512, 1);
+		if (mmc_resp_type(cmd) & MMC_RSP_136)
+			/* R2 (136-bit) arrives through the RSP17 DMA path */
+			ret = dhc_sdmmc_transfer(priv, cmd, dma_buffer,
+						 SD_TRANSFER_CMD_CODE_SENDCMDGETRSP, 17, 1);
+		else
+			ret = dhc_sdmmc_transfer(priv, cmd, dma_buffer,
+						 SD_TRANSFER_CMD_CODE_SENDCMDGETRSP, 512, 1);
 	}
 
 	if (cmd->opcode == MMC_SELECT_CARD) {
@@ -770,11 +978,17 @@ static void dhc_sdmmc_send_command(struct dhc_sdmmc_priv *priv, struct mmc_comma
 	if (ret) {
 		if (cmd->opcode == 49 || cmd->opcode == 59 || cmd->opcode == 48 || cmd->opcode == 58) {
 			dhc_sdmmc_reset(priv);
-			cmd->error = -110;
-		} else
-			cmd->error = -DHC_MMC_ERR_FAILED;
-	} else
-		cmd->error = -DHC_MMC_ERR_FAILED;
+			cmd->error = -ETIMEDOUT;
+		} else {
+			cmd->error = -EIO;
+		}
+	} else {
+		/* success - this used to also be set to -DHC_MMC_ERR_FAILED,
+		 * i.e. every command was reported to the mmc core as failed
+		 * even when it had completed correctly. Card identification
+		 * could therefore never progress past the first command. */
+		cmd->error = 0;
+	}
 }
 
 static void dhc_sdmmc_request(struct mmc_host *host, struct mmc_request *req)
@@ -1110,7 +1324,6 @@ static int dhc_sdmmc_init(struct dhc_sdmmc_priv *priv)
 
 	writel(0x16, priv->base + REG_SD_ISR);
 	writel(0x16, priv->base + REG_SD_ISREN);
-	writel(0x06, priv->base + REG_SD_ISREN);
 
 	ret = dhc_sdmmc_sync(priv);
 	if (ret)
@@ -1161,25 +1374,34 @@ static const struct mmc_host_ops dhc_sdmmc_ops = {
 	.start_signal_voltage_switch	= dhc_sdmmc_start_signal_voltage_switch,
 };
 
+/*
+ * Interrupt handler.
+ *
+ * IMPORTANT: this must never touch the SB2 sync register. An SB2 write is a
+ * bus-drain handshake for the whole card-reader complex; if it is issued from
+ * IRQ context while the controller has a transaction in flight, the write
+ * never completes and the CPU spins with interrupts masked (RCU stall on
+ * CPU0). SB2 is drained only from process/work context.
+ *
+ * Per the UNICORN-CR-ARCH spec, SD_ISR bit 0 is a write strobe ("1 to set"),
+ * not a status bit, so it is never written and never enabled.
+ */
 static irqreturn_t dhc_sdmmc_irq(int irq, void *dev_id)
 {
 	struct dhc_sdmmc_priv *priv = dev_id;
 	u32 val;
 
-	dhc_sdmmc_sync(priv);
 	val = readl(priv->base + REG_SD_ISR);
+	if (!val)
+		return IRQ_NONE;
 
-	if (!(val & (SD_ISR_CARD_END | SD_ISR_CARD_ERR | SD_ISR_DMA_DONE))) {
-		/* Spurious interrupt (card-detect line noise seen on BPI-W2):
-		 * ack everything and disable the card-detect interrupt enable
-		 * (bit 0); card hotplug is handled by the plug timer poll. */
-		writel(0x17, priv->base + REG_SD_ISR);	/* ack all, incl. bit 0 */
-		writel(0x17, priv->base + REG_SD_ISREN);	/* mask all */
-		return IRQ_HANDLED;
-	}
+	if (!(val & (SD_ISR_CARD_END | SD_ISR_CARD_ERR | SD_ISR_DMA_DONE)))
+		return IRQ_NONE;
 
+	/* write-1-to-clear the status bits (bit 0 strobe stays 0) */
+	writel(val & (SD_ISR_CARD_END | SD_ISR_CARD_ERR | SD_ISR_DMA_DONE),
+	       priv->base + REG_SD_ISR);
 	complete(&priv->sent);
-	writel(0x16, priv->base + REG_SD_ISR);
 	return IRQ_HANDLED;
 }
 
@@ -1401,11 +1623,11 @@ static int dhc_sdmmc_probe(struct platform_device *pdev)
 
 	init_completion(&priv->sent);
 
-	/* Clear any interrupts pending since boot before requesting the IRQ;
-	 * the handler calls complete(&priv->sent). */
+	/* Clear pending status and keep every interrupt source masked until
+	 * the controller is fully initialised. Requesting the IRQ with sources
+	 * enabled lets a stale status fire the handler mid-probe. */
 	writel(0x16, priv->base + REG_SD_ISR);
-	writel(0x16, priv->base + REG_SD_ISREN);
-	writel(0x06, priv->base + REG_SD_ISREN);
+	writel(0x00, priv->base + REG_SD_ISREN);
 
 	ret = devm_request_irq(&pdev->dev, ret, dhc_sdmmc_irq, 0, dev_name(&pdev->dev), priv);
 	if (ret < 0)
