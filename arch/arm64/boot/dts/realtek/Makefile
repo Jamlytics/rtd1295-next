@@ -20,4 +20,4 @@ dtb-$(CONFIG_ARCH_REALTEK) += rtd1619-mjolnir.dtb
 dtb-$(CONFIG_ARCH_REALTEK) += rtd-1296-pelican-rescue.dtb
 dtb-$(CONFIG_ARCH_REALTEK) += rtd-1296-pelican-1GB.dtb
 
-dtb-$(CONFIG_ARCH_REALTEK) += rtd1296-bananapi-w2-next.dtb
+dtb-$(CONFIG_ARCH_REALTEK) += rtd1296-bananapi-w2.dtb

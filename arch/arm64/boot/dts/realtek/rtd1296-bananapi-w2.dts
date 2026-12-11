@@ -5,7 +5,6 @@
 /memreserve/	0x0000000001b00000 0x00000000004be000;
 
 #include <dt-bindings/clock/realtek,rtd1295.h>
-/*#include <dt-bindings/clock/realtek,clock-rtd129x.h>*/
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/reset/realtek,rtd1295.h>
@@ -304,6 +303,14 @@
 			};
 
 			mmc@10400 {
+				/* SD slot: driver binds and detects the card, but the
+				   controller shares the CR/SD register block and the SB2
+				   sync register with the eMMC driver, and this in-tree
+				   driver has none of the hardware-semaphore locking the
+				   vendor BSP uses (see rtk_sdmmc.c: cr_sd_sem +
+				   rtk_lockapi_hwlock). Enabling it alongside eMMC wedges
+				   CPU0 (RCU stall) once a card is seen.
+				   Re-enable only after adding that mutual exclusion. */
 				compatible = "realtek,rtd1295-sdmmc";
 				reg = <0x10400 0x200>;
 				crt-syscon = <0x0f>;
@@ -323,7 +330,6 @@
 				sd-uhs-sdr25;
 				sd-uhs-sdr50;
 				sd-uhs-sdr104;
-				status = "okay";
 				gpios = <0x19 0x63 0x00>;
 				bus-width = <0x04>;
 			};
@@ -748,6 +754,7 @@
 				pinctrl-names = "default";
 				pinctrl-0 = <0x28>;
 				sb4-syscon = <0x29>;
+				realtek,quirk-sb4;
 				clocks = <0x18 0x11>;
 				resets = <0x17 0x08 0x17 0x0d 0x17 0x0e 0x17 0x06 0x17 0x0f 0x17 0x07 0x2a 0x0d>;
 				reset-names = "pcie", "pcie_core", "pcie_power", "pcie_stitch", "pcie_nonstitch", "pcie_phy", "pcie_phy_mdio";
@@ -788,6 +795,7 @@
 				pinctrl-names = "default";
 				pinctrl-0 = <0x2c>;
 				sb4-syscon = <0x29>;
+				realtek,quirk-sb4;
 				clocks = <0x18 0x35>;
 				resets = <0x17 0x11 0x17 0x14 0x17 0x15 0x17 0x13 0x17 0x16 0x17 0x10 0x2a 0x0e>;
 				reset-names = "pcie", "pcie_core", "pcie_power", "pcie_stitch", "pcie_nonstitch", "pcie_phy", "pcie_phy_mdio";
@@ -834,8 +842,7 @@
 					target-supply = <0x30>;
 				};
 			};
-			
-			/* Disabled because &misc_irq_mux can not be found. Tina G 17.03.2026 */
+
 			/*lsadc: adc@12800 {
 				compatible = "realtek,rtd1295-lsadc";
 				reg = <0x12800 0x200>;
@@ -844,7 +851,7 @@
 				status = "disabled";
 			};*/
 
-			usb@13200 {
+			usb@98013200 {
 				compatible = "realtek,rtd1295-dwc3";
 				reg = <0x13200 0x200>;
 				#address-cells = <1>;
@@ -857,20 +864,70 @@
 					interrupts = <GIC_SPI 21 IRQ_TYPE_LEVEL_HIGH>;
 				};
 			};
-
-			gmac: ethernet@16000 {
-				compatible = "realtek,r8168";
-				pinctrl-names = "default";
-				pinctrl-0 = <&rgmii0_pins>, <&etn_led_pins>;
-				reg = <0x16000 0x1000>, <0x705c 0x8>, <0x7fc0 0x4>;
-				/*CLK_EN_ETN_250M = 11 CLK_EN_ETN_SYS=12*/
-				clocks = <&iso_clkc 12>, <&iso_clkc 11>; 
-				clock-names = "sys", "250m";
-				resets = <&iso_reset RTD1295_ISO_RSTN_GMAC>, <&iso_reset RTD1295_ISO_RSTN_GPHY>;
-				interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_HIGH>;
-				status = "disabled";
+			/* USB: not yet functional on this board. The vendor BSP
+			   brings up an EHCI+OHCI pair here (Realtek rle0599 UTMI PHY
+			   plus rtk-usb-manager power sequencing), which needs porting
+			   to the generic PHY framework. Nodes left disabled until then. */
+			/* USB2.0 EHCI + OHCI companion.
+			 * WARNING: the whole USB IP block is powered down by default:
+			 *   0x98013000 (EHCI)  reads 0xDEADBEEF
+			 *   0x98013340 (PHY)   reads 0xDEADBEEF
+			 *   0x98007f7c/0x98007f80 (usb0 SRAM power/ctrl) read 0
+			 * Enabling the clk_en_usb gate (CRT 0x9800000c bit 4) and/or
+			 * writing the SRAM power bits is NOT enough. Touching these
+			 * registers with the block still down wedges the CPU, so the
+			 * generic ehci-platform / ohci-platform drivers cannot be used:
+			 *   - ehci-platform oopses in ehci_halt (garbage CAPLENGTH),
+			 *   - ohci-platform spins until an RCU stall.
+			 * The vendor BSP brings the block up in rtk-usb-manager.c
+			 * (power_ctrl_reg: usb_ctrl/usb{0,1}_sram_pwr{,_ctrl}/p*_l4_icg/
+			 * p*_utmi_reset/usb_phy_ctrl, plus the "apply" reset and the
+			 * rle0599 UTMI PHY driver). Port that first, then re-enable.
+			 * These nodes are kept enabled only so the drivers bind once the
+			 * modules (CONFIG_USB_*=m) are loaded with power already applied. */
+			nic1: usb@98013000 {
+				compatible = "generic-ehci";
+				reg = <0x13000 0x100>;
+				interrupts = <0x00 0x15 0x04>;
+				status = "okay";
 			};
 
+			usb@98013400 {
+				compatible = "generic-ohci";
+				reg = <0x13400 0x100>;
+				interrupts = <0x00 0x15 0x04>;
+				status = "okay";
+			};
+			nic2: ethernet@98016000 {
+				/* Built-in RTL8168-style GMAC; bound by drivers/net/ethernet/realtek/r8169soc.c
+				   (built with CONFIG_R8169). Node layout copied from the SinoVoIP 4.9
+				   vendor DT gmac@98016000. reg[1] is the ISO syscon, used by the driver
+				   for the ETN reset/clock control registers. */
+				compatible = "realtek,8168";
+				reg = <0x16000 0x1000 0x7000 0x1000>;
+				interrupts = <0x00 0x16 0x04>;
+				interrupt-names = "macirq";
+
+				/* ISO clock bits: 11 = clk_en_etn_250m, 12 = clk_en_etn_sys */
+				clocks = <&iso_clkc 0x0b>, <&iso_clkc 0x0c>;
+				clock-names = "etn_250m", "etn_sys";
+
+				/* ISO reset bits: 9 = IRSTN_GMAC, 10 = IRSTN_GPHY */
+				resets = <&iso_reset 0x09>, <&iso_reset 0x0a>;
+				reset-names = "gmac", "gphy";
+
+				rtl-config = <0x01>;
+				output-mode = <0x00>; // OUTPUT_EMBEDDED_PHY (vendor W2 DT value)
+				rgmii-voltage = <0x01>;
+				rgmii-tx-delay = <0x00>;
+				rgmii-rx-delay = <0x00>;
+				ext-phy-id = <0x01>;
+				eee = <0x00>;
+
+				pinctrl-names = "default";
+				pinctrl-0 = <&rgmii0_pins &etn_led_pins>;
+				status = "okay";
+			};
 		};
 
 		interrupt-controller@ff011000 {
