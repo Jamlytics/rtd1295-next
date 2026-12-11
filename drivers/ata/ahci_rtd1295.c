@@ -2,6 +2,8 @@
 #include <linux/bitfield.h>
 #include <linux/bitops.h>
 #include <linux/gpio.h>
+#include <linux/mfd/syscon.h>
+#include <linux/regmap.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
@@ -154,7 +156,34 @@ static int rtd1295_ahci_mdio_sata_phy_write(void __iomem *base,
 #define REG_PHY_BACR		0x11
 #define REG_PHY_ANA27		0x27
 
-static void rtd1295_ahci_phy_init(struct device *dev, void __iomem *base, int port)
+#define SB2_CHIP_REV		0x204
+#define CHIP_REV_A01		0x00010000
+#define CHIP_REV_B00		0x00020000
+
+static u32 rtd1295_ahci_chip_rev(void)
+{
+	struct device_node *np, *parent;
+	struct regmap *sb2;
+	u32 rev = 0;
+
+	np = of_find_compatible_node(NULL, NULL, "realtek,rtd1295-sb2");
+	if (!np)
+		return 0;
+
+	parent = of_get_parent(np);
+	of_node_put(np);
+	if (parent) {
+		sb2 = syscon_node_to_regmap(parent);
+		of_node_put(parent);
+		if (!IS_ERR(sb2))
+			regmap_read(sb2, SB2_CHIP_REV, &rev);
+	}
+
+	return rev;
+}
+
+static void rtd1295_ahci_phy_init(struct device *dev, void __iomem *base, int port,
+				  u32 chip_rev)
 {
 	int ret;
 
@@ -213,16 +242,7 @@ static void rtd1295_ahci_phy_init(struct device *dev, void __iomem *base, int po
 
 	rtd1295_ahci_mdio_sata_phy_write(base, 0x16, 0x0770);
 
-// for rx sensitivity
-	rtd1295_ahci_mdio_sata_phy_write(base, 0x09, 0x7210);
-/*	if(ahci_dev->port[port]->phy_status==0) {
-		rtd1295_ahci_mdio_sata_phy_write(base, 0x03, 0x2764);
-	} else if(ahci_dev->port[port]->phy_status==2) {
-		rtd1295_ahci_mdio_sata_phy_write(base, 0x03, 0x2771);
-	}*/
-	rtd1295_ahci_mdio_sata1_phy_write(base, 0x03, 0x2771);
-	rtd1295_ahci_mdio_sata2_phy_write(base, 0x03, 0x2768);
-	rtd1295_ahci_mdio_sata3_phy_write(base, 0x03, 0x2768);
+	rtd1295_ahci_mdio_sata_phy_write(base, 0x2a, 0x4000);
 
 	rtd1295_ahci_mdio_sata_phy_write(base, 0x10, 0x2900);
 
@@ -268,6 +288,30 @@ static void rtd1295_ahci_phy_init(struct device *dev, void __iomem *base, int po
 	rtd1295_ahci_mdio_sata_phy_write(base, 0x0c, 0x4000);
 
 	rtd1295_ahci_mdio_sata_phy_write(base, 0x17, 0x0027);
+
+	/* RTD129x default TX swing, level 2 (the BSP value). Synology
+	 * boards set their own values above. */
+	if (!of_machine_is_compatible("synology,ds418j") &&
+	    !of_machine_is_compatible("synology,ds418")) {
+		rtd1295_ahci_mdio_sata_phy_write(base, 0x20, 0x94a7);
+		rtd1295_ahci_mdio_sata_phy_write(base, 0x21, 0x587a);
+	}
+
+	/* RX sensitivity, by chip revision (BSP tables). This board is
+	 * B01; the old A01 values kept port 0 from linking. */
+	if (chip_rev <= CHIP_REV_A01) {
+		rtd1295_ahci_mdio_sata_phy_write(base, 0x09, 0x7210);
+		rtd1295_ahci_mdio_sata1_phy_write(base, 0x03, 0x2773);
+		rtd1295_ahci_mdio_sata2_phy_write(base, 0x03, 0x2768);
+		rtd1295_ahci_mdio_sata3_phy_write(base, 0x03, 0x2768);
+	} else {
+		rtd1295_ahci_mdio_sata_phy_write(base, 0x09, 0x4210);
+		rtd1295_ahci_mdio_sata1_phy_write(base, 0x03, 0x276f);
+		rtd1295_ahci_mdio_sata2_phy_write(base, 0x03, 0x276d);
+		rtd1295_ahci_mdio_sata3_phy_write(base, 0x03, 0x276d);
+	}
+	if (chip_rev == CHIP_REV_B00)
+		rtd1295_ahci_mdio_sata_phy_write(base, 0x2a, 0x7c00);
 }
 
 static void rtd1295_ahci_mac_init(struct device *dev, void __iomem *base, int port)
@@ -385,6 +429,7 @@ static int rtd1295_ahci_probe(struct platform_device *pdev)
 	void __iomem *ukbase;
 	struct device_node *child;
 	int rc;
+	u32 chip_rev = rtd1295_ahci_chip_rev();
 
 	hpriv = ahci_platform_get_resources(pdev, 0);
 	if (IS_ERR(hpriv))
@@ -458,7 +503,7 @@ static int rtd1295_ahci_probe(struct platform_device *pdev)
 		}
 
 		rtd1295_ahci_mac_init(&pdev->dev, hpriv->mmio, port);
-		rtd1295_ahci_phy_init(&pdev->dev, hpriv->mmio, port);
+		rtd1295_ahci_phy_init(&pdev->dev, hpriv->mmio, port, chip_rev);
 
 		if (phy_pow_reset) {
 			dev_info(port_dev, "resetting PHY Pow for port %u", port);
